@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 
 from .cases import Case, generate_cases
+from .payload_fuzz import payload_cases
+from .planning import request_variants
 
 MAX_CASES = 256
 CATEGORIES = ("request", "transport", "address_claim", "diagnostics")
@@ -29,6 +31,16 @@ def _canonical(value: object) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
 
 
+def _case_dicts(cases: list[Case]) -> list[dict[str, object]]:
+    return [
+        {"id": case.case_id, "category": case.category, "description": case.description,
+         "steps": [{"advance_ms": step.advance_ms,
+                    "frame": step.frame.to_dict() if step.frame else None}
+                   for step in case.steps]}
+        for case in cases
+    ]
+
+
 def build_plan(
     source: int, target: int, pgn: int, max_cases: int = MAX_CASES,
     category: str | None = None,
@@ -43,13 +55,7 @@ def build_plan(
         "available_cases": available,
         "planned_cases": len(cases),
         "omitted_cases": available - len(cases),
-        "cases": [
-            {"id": case.case_id, "category": case.category, "description": case.description,
-             "steps": [{"advance_ms": step.advance_ms,
-                        "frame": step.frame.to_dict() if step.frame else None}
-                       for step in case.steps]}
-            for case in cases
-        ],
+        "cases": _case_dicts(cases),
         "limitations": [
             "Offline preview only; not an authorization or a safety assessment.",
             "The content hash checks consistency, not authenticity.",
@@ -60,7 +66,32 @@ def build_plan(
     return plan
 
 
-def validate_plan(path: Path) -> dict[str, object]:
+def build_payload_plan(
+    source: int, target: int, response_pgn: int, payload_pgn: int,
+    payload: bytes, seed: int, count: int,
+) -> dict[str, object]:
+    request_variants(response_pgn)
+    cases = payload_cases(source, target, payload_pgn, payload, seed, count)
+    plan: dict[str, object] = {
+        "schema_version": 1, "mode": "offline_plan", "generator": "payload-xorshift32-v1",
+        "parameters": {
+            "source": source, "target": target, "requested_pgn": response_pgn,
+            "payload_pgn": payload_pgn, "payload_hex": payload.hex().upper(),
+            "seed": seed, "count": count,
+        },
+        "available_cases": len(cases), "planned_cases": len(cases), "omitted_cases": 0,
+        "cases": _case_dicts(cases),
+        "limitations": [
+            "Offline preview only; not an authorization or a safety assessment.",
+            "The content hash checks consistency, not authenticity.",
+            "Payload mutations may affect application behavior.",
+        ],
+    }
+    plan["plan_sha256"] = hashlib.sha256(_canonical(plan)).hexdigest()
+    return plan
+
+
+def load_validated_plan(path: Path) -> dict[str, object]:
     with path.open("rb") as stream:
         raw = stream.read(MAX_PLAN_BYTES + 1)
     if len(raw) > MAX_PLAN_BYTES:
@@ -73,12 +104,24 @@ def validate_plan(path: Path) -> dict[str, object]:
         raise ValueError("invalid plan structure")
     parameters = plan["parameters"]
     try:
-        expected = build_plan(parameters["source"], parameters["target"], parameters["requested_pgn"],
-                              parameters["max_cases"], parameters["category"])
+        if plan.get("generator") == "payload-xorshift32-v1":
+            expected = build_payload_plan(
+                parameters["source"], parameters["target"], parameters["requested_pgn"],
+                parameters["payload_pgn"], bytes.fromhex(parameters["payload_hex"]),
+                parameters["seed"], parameters["count"],
+            )
+        else:
+            expected = build_plan(parameters["source"], parameters["target"], parameters["requested_pgn"],
+                                  parameters["max_cases"], parameters["category"])
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError(f"invalid plan parameters: {exc}") from exc
     if _canonical(expected) != _canonical(plan):
         raise ValueError("plan does not match the generated case plan")
+    return plan
+
+
+def validate_plan(path: Path) -> dict[str, object]:
+    expected = load_validated_plan(path)
     return {"mode": "plan_validation", "result": "consistent",
             "plan_sha256": expected["plan_sha256"], "planned_cases": expected["planned_cases"],
             "limitations": ["Consistency does not establish safety, authorization or authenticity."]}

@@ -23,10 +23,14 @@ class _Transfer:
     next_sequence: int = 1
     payload: bytearray = field(default_factory=bytearray)
     lines: list[int] = field(default_factory=list)
+    window_first: int | None = None
+    window_last: int | None = None
+    flow_control_observed: bool | None = True
 
 
 def analyze(frames: list[CaptureFrame], source: dict[str, object]) -> dict[str, object]:
     sessions: dict[tuple[int, int], _Transfer] = {}
+    pending_ack: dict[tuple[int, int, int], tuple[_Transfer, dict[str, object]]] = {}
     events: list[dict[str, object]] = []
     diagnostics: list[dict[str, object]] = []
     regressions: list[int] = []
@@ -70,7 +74,10 @@ def analyze(frames: list[CaptureFrame], source: dict[str, object]) -> dict[str, 
                     continue
                 if len(sessions) >= MAX_SESSIONS:
                     raise ValueError(f"more than {MAX_SESSIONS} simultaneous TP sessions")
-                sessions[key] = _Transfer(ident.source, ident.destination, pgn, length, count, line)
+                sessions[key] = _Transfer(
+                    ident.source, ident.destination, pgn, length, count, line,
+                    flow_control_observed=True if control == 0x10 else None,
+                )
                 events.append({"kind": "transfer_started", "source_line": line,
                                "mode": "bam" if control == 0x20 else "rts", "pgn": pgn})
             elif control == 0xFF:
@@ -81,6 +88,35 @@ def analyze(frames: list[CaptureFrame], source: dict[str, object]) -> dict[str, 
                     del sessions[key]
                 events.append({"kind": "abort_observed", "source_line": line,
                                "matching_sessions": len(matching)})
+            elif control == 0x11:
+                assert ident.destination is not None
+                session = sessions.get((ident.destination, ident.source))
+                if session is None or session.pgn != pgn:
+                    events.append({"kind": "cts_without_observed_session", "source_line": line})
+                elif data[3:5] != b"\xff\xff" or (data[1] and (
+                    data[2] != session.next_sequence or data[2] + data[1] - 1 > session.packets
+                )):
+                    session.flow_control_observed = False
+                    events.append({"kind": "unsupported_or_invalid_cts", "source_line": line})
+                else:
+                    session.window_first = data[2] if data[1] else None
+                    session.window_last = data[2] + data[1] - 1 if data[1] else None
+                    events.append({"kind": "cts_observed", "source_line": line,
+                                   "packet_count": data[1], "next_packet": data[2]})
+            elif control == 0x13:
+                assert ident.destination is not None
+                key = (ident.destination, ident.source, pgn)
+                pending = pending_ack.get(key)
+                if pending is None:
+                    events.append({"kind": "ack_without_observed_transfer", "source_line": line})
+                elif (int.from_bytes(data[1:3], "little") != pending[0].length
+                      or data[3] != pending[0].packets or data[4] != 0xFF):
+                    events.append({"kind": "ack_fields_mismatch", "source_line": line})
+                else:
+                    pending[1]["acknowledgement_not_verified"] = False
+                    pending[1]["acknowledgement_line"] = line
+                    del pending_ack[key]
+                    events.append({"kind": "matching_ack_observed", "source_line": line})
             else:
                 events.append({"kind": "cm_control_observed", "source_line": line,
                                "control": control, "pgn": pgn})
@@ -96,16 +132,35 @@ def analyze(frames: list[CaptureFrame], source: dict[str, object]) -> dict[str, 
                 events.append({"kind": "invalid_data_sequence_or_length", "source_line": line,
                                "start_line": session.start_line})
                 continue
+            if session.destination != 0xFF and (
+                session.window_first is None or session.window_last is None
+                or not session.window_first <= data[0] <= session.window_last
+            ):
+                session.flow_control_observed = False
+                events.append({"kind": "data_outside_observed_cts_window", "source_line": line,
+                               "start_line": session.start_line})
             session.payload.extend(data[1:])
             session.lines.append(line)
             session.next_sequence += 1
             if data[0] == session.packets:
                 payload = bytes(session.payload[:session.length])
                 refs = [session.start_line, *session.lines]
-                events.append({"kind": "payload_reassembled", "source": session.source,
-                               "destination": session.destination, "pgn": session.pgn,
-                               "source_lines": refs, "payload_hex": payload.hex().upper(),
-                               "acknowledgement_not_verified": True})
+                completion: dict[str, object] = {
+                    "kind": "payload_reassembled", "source": session.source,
+                    "destination": session.destination, "pgn": session.pgn,
+                    "source_lines": refs, "payload_hex": payload.hex().upper(),
+                    "flow_control_observed": session.flow_control_observed,
+                    "acknowledgement_not_verified": True if session.destination != 0xFF else None,
+                }
+                events.append(completion)
+                if session.destination != 0xFF:
+                    key_ack = (session.source, session.destination, session.pgn)
+                    if key_ack in pending_ack:
+                        events.append({"kind": "prior_ack_unobserved",
+                                       "source_line": line, "pgn": session.pgn})
+                    elif len(pending_ack) >= MAX_SESSIONS:
+                        raise ValueError(f"more than {MAX_SESSIONS} pending TP acknowledgements")
+                    pending_ack[key_ack] = (session, completion)
                 if session.pgn == DM1:
                     diagnostics.append({"source": session.source, "source_lines": refs,
                                         "dm1": decode_dm1(payload)})
@@ -120,7 +175,9 @@ def analyze(frames: list[CaptureFrame], source: dict[str, object]) -> dict[str, 
         "limitations": [
             "Capture completeness and source authenticity are not established.",
             "All selected extended identifiers are interpreted as J1939.",
-            "Transport reassembly does not validate CTS windows, acknowledgements or timing.",
+            "Captured Rx and Tx frames are not separated in inventory or reassembly.",
+            "Transport analysis supports sequential CTS windows only; timing is not validated.",
+            "Unobserved or unsupported control traffic is not proof of device misbehavior.",
             "Observations are not vulnerability or compliance verdicts.",
             "DM1 conversion-method 1 SPNs are not decoded.",
         ],
@@ -128,6 +185,10 @@ def analyze(frames: list[CaptureFrame], source: dict[str, object]) -> dict[str, 
         "inventory": inventory([record.frame for record in frames]),
         "transport_events": events,
         "incomplete_transfers": incomplete,
+        "unacknowledged_transfers": [
+            {"source": session.source, "destination": session.destination, "pgn": session.pgn,
+             "start_line": session.start_line} for session, _ in pending_ack.values()
+        ],
         "diagnostics": diagnostics,
         "timestamp_regression_lines": regressions,
     }

@@ -1,5 +1,6 @@
 import contextlib
 import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,6 +13,7 @@ except ImportError:
 
 from j1939_security_platform.cli import main
 from j1939_security_platform.hardware import observe
+from j1939_security_platform.evidence import validate_evidence
 
 
 @unittest.skipIf(can is None, "optional python-can dependency not installed")
@@ -43,6 +45,7 @@ class HardwareMockTests(unittest.TestCase):
             self.assertEqual(report["source"]["counts"]["standard"], 1)
             self.assertEqual(report["source"]["stop_reason"], "frame_limit")
             self.assertEqual(report["frames"][0]["source_line"], 2)
+            self.assertEqual(report["frames"][0]["direction"], "Rx")
             bus.shutdown.assert_called_once()
 
     def test_receive_failure_shuts_down_and_is_not_reported_as_success(self):
@@ -63,6 +66,36 @@ class HardwareMockTests(unittest.TestCase):
             self.assertTrue((output / "run.json").exists())
             self.assertFalse((output / "report.json").exists())
             factory.assert_not_called()
+
+    def test_partial_evidence_is_retained_on_receive_error(self):
+        message = can.Message(timestamp=1.25, arbitration_id=0x18FECA80,
+                              is_extended_id=True, data=b"\x01")
+        with tempfile.TemporaryDirectory() as temp, patch("can.Bus") as factory:
+            output = Path(temp) / "attempt"
+            bus = factory.return_value
+            bus.recv.side_effect = [message, can.CanOperationError("simulated failure")]
+            args = ["observe", "--interface", "socketcan", "--channel", "can0",
+                    "--output", str(output), "--acknowledge-hardware-risk", "--confirm-listen-only"]
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(main(args), 2)
+            evidence = [json.loads(line) for line in (output / "evidence.jsonl").read_text().splitlines()]
+            self.assertEqual(len(evidence), 1)
+            self.assertEqual(evidence[0]["data"], "01")
+            self.assertFalse((output / "report.json").exists())
+            bus.shutdown.assert_called_once()
+
+    def test_completed_passive_bundle_evidence_is_verified(self):
+        message = can.Message(timestamp=1.25, arbitration_id=0x18FECA80,
+                              is_extended_id=True, data=b"\x01")
+        with tempfile.TemporaryDirectory() as temp, patch("can.Bus") as factory:
+            output = Path(temp) / "run"
+            factory.return_value.recv.return_value = message
+            args = ["observe", "--interface", "socketcan", "--channel", "can0",
+                    "--max-frames", "1", "--output", str(output),
+                    "--acknowledge-hardware-risk", "--confirm-listen-only"]
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(main(args), 0)
+            self.assertEqual(validate_evidence(output)["record_count"], 1)
 
 
 if __name__ == "__main__":

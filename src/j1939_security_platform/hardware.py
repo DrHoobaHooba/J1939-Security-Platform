@@ -3,6 +3,7 @@
 import math
 import re
 import time
+from collections.abc import Callable
 
 from .analysis import analyze
 from .capture import CaptureFrame
@@ -17,6 +18,7 @@ PCAN_BITRATES = {
 def observe(
     interface: str, channel: str, bitrate: int | None, seconds: int,
     max_frames: int, acknowledge_risk: bool, confirm_listen_only: bool,
+    record: Callable[[dict[str, object]], None] | None = None,
 ) -> dict[str, object]:
     if interface not in ("pcan", "socketcan"):
         raise ValueError("supported interfaces are pcan and socketcan")
@@ -66,6 +68,14 @@ def observe(
             if message is None:
                 continue
             counts["received"] += 1
+            if record is not None:
+                record({
+                    "sequence": counts["received"], "source_timestamp": message.timestamp,
+                    "arbitration_id": message.arbitration_id, "data": bytes(message.data).hex().upper(),
+                    "dlc": message.dlc, "extended": message.is_extended_id,
+                    "remote": message.is_remote_frame, "error": message.is_error_frame,
+                    "fd": message.is_fd, "rx": message.is_rx,
+                })
             if message.is_error_frame:
                 counts["error"] += 1
             elif message.is_remote_frame:
@@ -82,7 +92,7 @@ def observe(
                 if message.dlc != len(message.data) or message.dlc > 8:
                     raise ValueError("backend returned an invalid Classical CAN DLC")
                 frames.append(CaptureFrame(counts["received"], str(message.timestamp),
-                                           channel, Frame(message.arbitration_id, bytes(message.data))))
+                                           channel, Frame(message.arbitration_id, bytes(message.data)), "Rx"))
             if counts["received"] >= max_frames:
                 stop_reason = "frame_limit"
                 break
@@ -105,6 +115,6 @@ def observe(
     report["limitations"].extend([
         "Hardware backend is not bench-qualified; driver drops are unknown.",
         "An application receive-only API does not prove that the controller emits no bits.",
-        "Interrupted or failed captures do not retain partial evidence.",
+        "Driver receive calls can delay cancellation and duration limits.",
     ])
     return report

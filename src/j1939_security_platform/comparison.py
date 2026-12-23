@@ -59,12 +59,17 @@ def compare_reports(baseline_path: Path, candidate_path: Path) -> dict[str, obje
     if first_channel != second_channel:
         raise ValueError("capture channels differ")
     changes: dict[str, object] = {}
+    presence: dict[str, object] = {}
     for field, key, maximum in (("pgn_counts", "pgn", 0x3FFFF), ("source_counts", "source", 0xFF)):
         before, after = _counts(baseline, field, key, maximum), _counts(candidate, field, key, maximum)
         changes[field] = [
             {key: value, "baseline_count": before.get(value, 0), "candidate_count": after.get(value, 0)}
             for value in sorted(before.keys() | after.keys())
         ]
+        presence[field] = {
+            "new_in_candidate": sorted(after.keys() - before.keys()),
+            "not_observed_in_candidate": sorted(before.keys() - after.keys()),
+        }
     return {
         "schema_version": 1,
         "mode": "comparison",
@@ -72,6 +77,7 @@ def compare_reports(baseline_path: Path, candidate_path: Path) -> dict[str, obje
         "candidate": candidate_path.name,
         "capture_mode": baseline["mode"],
         "counts": changes,
+        "presence": presence,
         "limitations": [
             "Counts are descriptive; observation durations and capture completeness may differ.",
             "Input report contents and source-mode assertions are not authenticated or revalidated.",
